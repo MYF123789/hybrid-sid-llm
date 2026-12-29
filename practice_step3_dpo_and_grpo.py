@@ -281,8 +281,11 @@ def run_checkpoints():
         pol_chosen = compute_response_logprobs(dpo_model, good_seq, good_lbl)
         pol_rejected = compute_response_logprobs(dpo_model, bad_seq, bad_lbl)
         loss_dpo = compute_dpo_loss(pol_chosen, pol_rejected, ref_chosen, ref_rejected, beta=0.5)
+        # 工业界 Llama-3 / RPO 标配防塌缩项 (DPO + NLL)：加一小项好回答的负对数似然，死死锚定好回答绝对概率！
+        nll_anchor = -pol_chosen.mean() / 10.0
+        loss_total = loss_dpo + 0.2 * nll_anchor
         opt_dpo.zero_grad()
-        loss_dpo.backward()
+        loss_total.backward()
         torch.nn.utils.clip_grad_norm_(dpo_model.parameters(), 1.0)
         opt_dpo.step()
 
@@ -312,7 +315,7 @@ def run_checkpoints():
     hit_before, vio_before = eval_dislike_violation(grpo_model, tokenizer, prompt, target_sid, disliked_sid, device)
     print(f"\n   [GRPO 对齐前病号模型] 目标命中率: {hit_before:.0%} | ❌ Dislike 违背率: {vio_before:.0%}")
 
-    opt_grpo = torch.optim.AdamW(grpo_model.parameters(), lr=5e-4)
+    opt_grpo = torch.optim.AdamW(grpo_model.parameters(), lr=1e-3)
     p_tensor = torch.tensor(p_ids, dtype=torch.long, device=device)
 
     for step in range(1, 41):
@@ -340,7 +343,7 @@ def run_checkpoints():
         grpo_model.train()
         for _ in range(2):
             pol_logp = compute_response_logprobs(grpo_model, rollouts, roll_labels)
-            loss_grpo = compute_grpo_loss(pol_logp, old_logp, ref_logp, advantages, clip_eps=0.2, kl_beta=0.1)
+            loss_grpo = compute_grpo_loss(pol_logp, old_logp, ref_logp, advantages, clip_eps=0.2, kl_beta=0.01)
             opt_grpo.zero_grad()
             loss_grpo.backward()
             torch.nn.utils.clip_grad_norm_(grpo_model.parameters(), 1.0)
