@@ -174,14 +174,28 @@ def expand_and_prepare_model(args, sid_tokens):
     return model, tokenizer, old_vocab_size
 
 
-def run_train_stage(stage_name, model, dataloader, total_steps, grad_accum, lr, use_8bit_optim):
+def run_train_stage(stage_name, model, dataloader, total_steps, grad_accum, lr, emb_lr, use_8bit_optim):
     model.train()
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    # 【大厂分层学习率 Differential LR】：新增的 1,024 个 SID 词向量从均值起步需要更大步长 (emb_lr=5*lr)，LoRA 保持温和 lr！
+    emb_params, lora_params = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if "embed_tokens" in name or "lm_head" in name:
+            emb_params.append(p)
+        else:
+            lora_params.append(p)
+
+    param_groups = [
+        {"params": lora_params, "lr": lr, "weight_decay": 0.01},
+        {"params": emb_params, "lr": emb_lr, "weight_decay": 0.0},
+    ]
+    trainable_params = lora_params + emb_params
     if use_8bit_optim:
         import bitsandbytes as bnb
-        optimizer = bnb.optim.PagedAdamW8bit(trainable_params, lr=lr, weight_decay=0.01)
+        optimizer = bnb.optim.PagedAdamW8bit(param_groups)
     else:
-        optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=0.01)
+        optimizer = torch.optim.AdamW(param_groups)
 
     scheduler = get_cosine_schedule_with_warmup(
         optimizer, num_warmup_steps=max(5, int(total_steps * 0.08)), num_training_steps=total_steps
@@ -191,7 +205,7 @@ def run_train_stage(stage_name, model, dataloader, total_steps, grad_accum, lr, 
     optimizer.zero_grad()
     t0 = time.time()
     running_loss = 0.0
-    print(f"\n🔥 开始【{stage_name}】总更新步数={total_steps}, 有效Batch={dataloader.batch_size * grad_accum}, lr={lr}")
+    print(f"\n🔥 开始【{stage_name}】总步数={total_steps}, 有效Batch={dataloader.batch_size * grad_accum}, lora_lr={lr}, sid_emb_lr={emb_lr}")
 
     for step in range(1, total_steps + 1):
         step_loss = 0.0
@@ -230,7 +244,7 @@ def run_train_stage(stage_name, model, dataloader, total_steps, grad_accum, lr, 
 def save_hybrid_checkpoint(model, tokenizer, old_vocab_size, save_dir):
     """精巧保存：只存 LoRA 权重 + 新增的 1,024 行 SID Embedding（仅约 8 MB，绝不冗余存整张 15 万词表！）"""
     os.makedirs(save_dir, exist_ok=True)
-    model.save_pretrained(save_dir)
+    model.save_pretrained(save_dir, save_embedding_layers=False)
     tokenizer.save_pretrained(save_dir)
     in_emb = model.get_input_embeddings().weight.detach().cpu()
     out_emb = model.get_output_embeddings().weight.detach().cpu()
@@ -258,6 +272,7 @@ def main():
     parser.add_argument("--sft_steps", type=int, default=800)
     parser.add_argument("--cpt_lr", type=float, default=2e-4)
     parser.add_argument("--sft_lr", type=float, default=1.5e-4)
+    parser.add_argument("--emb_lr", type=float, default=1e-3, help="新增 SID Embedding 专属高学习率（5x LoRA lr）")
     parser.add_argument("--smoke_test", action="store_true", help="快速 2 分钟冒烟测试（只跑 20 步 CPT + 30 步 SFT）")
     args = parser.parse_args()
 
@@ -277,12 +292,12 @@ def main():
     # 1) 阶段 1：CPT 语义对齐增量预训练
     cpt_data = load_jsonl(os.path.join(args.data_dir, "cpt_corpus.jsonl"), limit=2000 if args.smoke_test else None)
     cpt_loader = DataLoader(CPTDataset(cpt_data, tokenizer), batch_size=args.batch_size, shuffle=True, collate_fn=collate_fn)
-    run_train_stage("Stage 1 CPT 对齐", model, cpt_loader, args.cpt_steps, args.grad_accum, args.cpt_lr, use_8bit_optim=args.use_qlora)
+    run_train_stage("Stage 1 CPT 对齐", model, cpt_loader, args.cpt_steps, args.grad_accum, args.cpt_lr, args.emb_lr, use_8bit_optim=args.use_qlora)
 
     # 2) 阶段 2：LoRA SFT（被动推荐 + CoT + Dislike 指令微调）
     sft_data = load_jsonl(os.path.join(args.data_dir, "sft_train.jsonl"), limit=2000 if args.smoke_test else None)
     sft_loader = DataLoader(SFTDataset(sft_data, tokenizer), batch_size=args.batch_size, shuffle=True, collate_fn=collate_fn)
-    run_train_stage("Stage 2 LoRA SFT", model, sft_loader, args.sft_steps, args.grad_accum, args.sft_lr, use_8bit_optim=args.use_qlora)
+    run_train_stage("Stage 2 LoRA SFT", model, sft_loader, args.sft_steps, args.grad_accum, args.sft_lr, args.emb_lr * 0.5, use_8bit_optim=args.use_qlora)
 
     save_hybrid_checkpoint(model, tokenizer, old_vocab_size, args.save_dir)
 

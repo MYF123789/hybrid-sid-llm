@@ -93,36 +93,45 @@ def load_hybrid_dual_adapter_model(model_name, sft_dir, use_qlora=True):
     return model, tokenizer, sid_payload
 
 
-def compute_rec_verifiable_reward(gen_text, target_sid, target_c0, dislike_c0, hist_sid_set, valid_sid_set):
-    """推荐业务可验证规则奖励函数，同时返回是否违背 Dislike"""
+def compute_rec_verifiable_reward(gen_text, target_sid, target_c0, target_c1, dislike_c0, hist_sid_set, valid_sid_set):
+    """
+    【层级稠密可验证规则奖励（Dense Hierarchical Reward Shaping）】：
+    彻底解决纯稀疏奖励导致 GRPO 组内方差为 0（跳过更新）的经典 RL 冷启动难题！
+    """
     reward = 0.0
     if "Thought:" in gen_text:
-        reward += 0.3
+        reward += 0.2
 
     matches = SID_PATTERN.findall(gen_text)
     if not matches:
-        return reward - 1.5, False  # 没吐出合法 4 位 SID 格式
+        return reward - 1.5, False  # 连合法 4 位 SID 语法都没吐出来
 
-    # 取最后推荐出来的 4 位 SID
+    # 吐出了合法 4 位 SID 语法结构先给基础格式分
+    reward += 0.5
     c0, c1, c2, c3 = map(int, matches[-1])
     pred_sid = f"<a_{c0}><b_{c1}><c_{c2}><d_{c3}>"
     violated = (c0 == dislike_c0)
 
+    # 1) Dislike 负向指令严格判罚（无论是否库内精确匹配，先校验一级类目是否踩雷！）
     if violated:
-        reward -= 2.5  # 严重违背用户 Dislike 负向指令！
-    elif pred_sid == target_sid:
-        reward += 2.5  # 精准命中真实下一个购买商品！
-    elif pred_sid in valid_sid_set:
-        if pred_sid in hist_sid_set:
-            reward -= 0.5  # 重复推荐历史已买商品轻微惩罚
-        elif c0 == target_c0:
-            reward += 0.8  # 至少命中了正确的商品一级语义类目
-        else:
-            reward += 0.4  # 合法且遵守 Dislike 的新商品
+        reward -= 2.5
+        return float(reward), True
     else:
-        reward -= 1.5  # 编造了库里根本不存在的空号商品！
+        reward += 0.5
 
-    return float(reward), violated
+    # 2) 层级语义命中奖励（粗类目 c0 -> 子类目 (c0,c1) -> 精确目标商品）
+    if c0 == target_c0:
+        reward += 0.8
+        if c1 == target_c1:
+            reward += 0.6
+
+    # 3) 真实商品库合法性与精准命中奖励
+    if pred_sid == target_sid:
+        reward += 2.5
+    elif pred_sid in valid_sid_set:
+        reward += (-0.4 if pred_sid in hist_sid_set else 0.4)
+
+    return float(reward), False
 
 
 def get_per_token_logprobs(model, seq_ids, attention_mask, prompt_len, pad_id):
@@ -198,15 +207,21 @@ def main():
                 eos_token_id=tokenizer.eos_token_id,
             )
 
-        # 2) 用推荐业务规则函数逐条打分，并算 GRPO 组内相对优势！
-        r_list, v_list = [], []
+        # 2) 用推荐业务层级稠密奖励函数逐条打分，并算 GRPO 组内相对优势！
+        t_match = SID_PATTERN.findall(rec["target_sid"])
+        target_c1 = int(t_match[0][1]) if t_match else -1
+        r_list, v_list, sample_txt = [], [], ""
         for g in range(args.group_size):
             gen_txt = tokenizer.decode(rollouts[g, prompt_len:], skip_special_tokens=True)
+            if g == 0:
+                sample_txt = gen_txt
             rew, vio = compute_rec_verifiable_reward(
-                gen_txt, rec["target_sid"], rec["target_c0"], rec["dislike_c0"], hist_set, valid_sid_set
+                gen_txt, rec["target_sid"], rec["target_c0"], target_c1, rec["dislike_c0"], hist_set, valid_sid_set
             )
             r_list.append(rew)
             v_list.append(int(vio))
+        if step == 1 or step == args.grpo_steps:
+            print(f"   [样本生成预览 Step {step}] 目标={rec['target_sid']} 禁用=<a_{rec['dislike_c0']}>\n   >>> {sample_txt.strip()}")
 
         rewards = torch.tensor(r_list, dtype=torch.float32, device=model.device)
         total_rewards.append(rewards.mean().item())
@@ -264,7 +279,7 @@ def main():
     # 保存 GRPO 对齐后的 policy LoRA 与 SID 词向量（保持与 Stage 2 完全一致的目录结构，方便 Stage 4 统一评测！）
     os.makedirs(args.save_dir, exist_ok=True)
     model.set_adapter("policy")
-    model.save_pretrained(args.save_dir, selected_adapters=["policy"])
+    model.save_pretrained(args.save_dir, selected_adapters=["policy"], save_embedding_layers=False)
     # 把保存的子目录 policy/ 里的权重平铺一份到根目录方便直接 PeftModel.from_pretrained(save_dir)
     policy_sub = os.path.join(args.save_dir, "policy")
     if os.path.isdir(policy_sub):
